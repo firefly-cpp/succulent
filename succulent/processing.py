@@ -54,9 +54,10 @@ class Processing:
     DEFAULT_IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'tif', 'tiff']
 
     def __init__(self, format, config, unittest=False):
-        # Validate format
+        # Validate format and configuration, with a clear message for mistakes
         if format not in ['csv', 'json', 'sqlite', 'image', 'xml']:
-            raise ValueError(f'Invalid format: {format}')
+            raise ValueError(f'Invalid format: {format} (use csv, json, sqlite, xml or image).')
+        self.validate_config(config, format)
 
         # Initialise attributes
         index = 1 if unittest else 2
@@ -101,7 +102,11 @@ class Processing:
                     self.timestamp = True
 
             if 'results' in config:
-                for results in config['results']:
+                # A list of settings (as in the docs) or a plain mapping
+                results_settings = config['results']
+                if isinstance(results_settings, dict):
+                    results_settings = [results_settings]
+                for results in results_settings or []:
                     if 'enable' in results:
                         self.enable_results = results['enable']
                     if 'export' in results:
@@ -120,6 +125,80 @@ class Processing:
                     '"allowed_extensions" must be a non-empty list of file extensions, '
                     'e.g. [\'jpg\', \'png\'].')
             self.allowed_extensions = [ext.strip().lstrip('.').lower() for ext in allowed]
+
+    @staticmethod
+    def validate_config(config, format):
+        """Check the configuration and explain any mistake.
+
+        Args:
+            config (dict): The configuration (as loaded from YAML).
+            format (str): The data format.
+
+        Raises:
+            ValueError: The configuration is incomplete or invalid. The
+            message says what to change.
+
+        Returns:
+            None
+        """
+        def fail(message):
+            raise ValueError(f'Invalid configuration: {message}')
+
+        if config is None:
+            fail('the configuration file is empty. Define at least "data", '
+                 'e.g. data: [{name: temperature}].')
+        if not isinstance(config, dict):
+            fail('the configuration must be a set of settings (key: value), '
+                 'e.g. data: [{name: temperature}].')
+
+        if 'data' not in config:
+            fail('"data" is missing. Define the measurements, e.g. data: [{name: temperature}]'
+                 + (', or for images data: [{key: image}].' if format == 'image' else '.'))
+        entries = config['data']
+        if not isinstance(entries, list) or not entries:
+            fail('"data" must be a list with at least one entry, e.g. data: [{name: temperature}].')
+        for number, entry in enumerate(entries, start=1):
+            if not isinstance(entry, dict):
+                fail(f'entry {number} in "data" must be a set of settings, e.g. {{name: temperature}}.')
+
+        if format == 'image':
+            key = entries[0].get('key')
+            if not isinstance(key, str) or not key.strip():
+                fail('the first entry in "data" needs a "key": the name of the file field '
+                     'in the upload, e.g. data: [{key: image}].')
+            return
+
+        names = []
+        for number, entry in enumerate(entries, start=1):
+            if 'name' not in entry:
+                fail(f'entry {number} in "data" needs a "name", e.g. {{name: temperature}}.')
+            name = entry['name']
+            if not isinstance(name, str) or not name.strip():
+                fail(f'the "name" of entry {number} in "data" must be text '
+                     f'(got {name!r}; put it in quotes, e.g. name: \'{name}\').')
+            if name in names:
+                fail(f'"{name}" is used more than once in "data"; each name must be unique.')
+            names.append(name)
+
+            bounds = {}
+            for key in ['min', 'max']:
+                value = entry.get(key)
+                if value is None:
+                    continue
+                try:
+                    if isinstance(value, bool):
+                        raise ValueError
+                    bounds[key] = float(value)
+                except (TypeError, ValueError):
+                    fail(f'"{key}" of "{name}" must be a number (got {value!r}).')
+            if 'min' in bounds and 'max' in bounds and bounds['min'] > bounds['max']:
+                fail(f'"min" of "{name}" ({entry["min"]}) is larger than its "max" ({entry["max"]}).')
+
+        results = config.get('results')
+        if results is not None and not (
+                isinstance(results, dict)
+                or (isinstance(results, list) and all(isinstance(r, dict) for r in results))):
+            fail('"results" must be a list of settings, e.g. results: [{enable: true}, {export: true}].')
 
     @staticmethod
     def valid_xml_name(name):
