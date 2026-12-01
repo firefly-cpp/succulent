@@ -337,6 +337,20 @@ class TestExplorePassword(ExploreTestCase):
         api, client = self.make_api(dict(TABLE_CONFIG, password=1234))
         self.assertEqual(client.post('/explore/login', data={'password': '1234'}).status_code, 302)
 
+    def test_session_cookie_flags(self):
+        response = self.client.post('/explore/login', data={'password': 's3cret'})
+        cookie = response.headers['Set-Cookie']
+        self.assertIn('HttpOnly', cookie)
+        self.assertIn('SameSite=Lax', cookie)
+
+    def test_own_samesite_setting_is_kept(self):
+        from succulent.explore import Explorer
+        api, client = self.make_api(dict(TABLE_CONFIG, password='s3cret', explore=[{'enable': False}]))
+        api.app.config['SESSION_COOKIE_SAMESITE'] = 'Strict'
+        Explorer(api.processing, [{'enable': True}]).register(api.app)
+        cookie = client.post('/explore/login', data={'password': 's3cret'}).headers['Set-Cookie']
+        self.assertIn('SameSite=Strict', cookie)
+
     def test_secret_key_from_config(self):
         api, client = self.make_api(dict(TABLE_CONFIG, password='x', secret_key='fixed-key'))
         self.assertEqual(api.app.secret_key, 'fixed-key')

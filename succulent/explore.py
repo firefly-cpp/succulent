@@ -165,8 +165,11 @@ class Explorer:
         """
         if not app.secret_key:
             app.secret_key = self.session_key()
-        app.config.setdefault('SESSION_COOKIE_SAMESITE', 'Lax')
-        app.config.setdefault('SESSION_COOKIE_HTTPONLY', True)
+        # Flask already defines these settings (SameSite as None), so they are
+        # set unless the application chose a value itself
+        if app.config.get('SESSION_COOKIE_SAMESITE') is None:
+            app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+        app.config['SESSION_COOKIE_HTTPONLY'] = True
         app.register_blueprint(self.blueprint)
 
     # ------------------------------------------------------------------
