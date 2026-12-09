@@ -266,17 +266,18 @@ class Explorer:
         session is accepted instead of a password header.
 
         Returns:
-            Response: The CSV file.
+            Response: The CSV file (only the header row if nothing is
+            stored yet).
         """
         if not self.allowed():
             return jsonify({'message': 'Unauthorised access.'}), 401
         if (self.processing.format not in self.TABLE_FORMATS
                 or not getattr(self.processing, 'enable_export', False)):
-            return jsonify({'message': 'Exporting is not enabled in your current configuration.'}), 400
+            return jsonify({'message': 'Exporting is not enabled in your current configuration.'}), 403
 
         df = self.load()
-        if df.empty:
-            return jsonify({'message': 'No data available.'}), 400
+        if df.empty and not len(df.columns):
+            df = self.processing.empty_table()
 
         response = make_response(df.to_csv(index=False))
         response.headers['Content-Disposition'] = 'attachment; filename=data.csv'

@@ -247,6 +247,8 @@ Prefer one of the headers, since URLs (including query parameters) are often wri
 curl -X POST http://localhost:8080/measure -H "Authorization: Bearer password" -H "Content-Type: application/json" -d '{"temperature": 21.5}'
 ```
 
+A request without the correct password is rejected with a `401` response and a `WWW-Authenticate: Bearer` header, so a device can tell a wrong password apart from invalid data (`400`).
+
 ### Data access
 To access data via the Succulent API, define the following setting in the `configuration.yml` file in the root directory:
 ```yml
@@ -263,7 +265,7 @@ results:
   - export: true # false by default
 ```
 
-To export the data, send a GET request (or navigate) to [http://localhost:8080/export](http://localhost:8080/export). To export password-protected data, send the password as described above. The data is downloaded as a CSV file (`data.csv`), whichever storage format (`csv`, `json`, `sqlite` or `xml`) you use. Exporting is not available for the `image` format.
+To export the data, send a GET request (or navigate) to [http://localhost:8080/export](http://localhost:8080/export). To export password-protected data, send the password as described above. The data is downloaded as a CSV file (`data.csv`), whichever storage format (`csv`, `json`, `sqlite` or `xml`) you use. Exporting is not available for the `image` format. If `/data` or `/export` is not enabled in the configuration (or not available for the format), it returns `403`. Before any data is stored, `/data` returns an empty list (`{"data": []}`) and `/export` a CSV file with only the header row.
 
 ### Data exploration
 succulent includes an optional web dashboard for monitoring the collected data in a browser. To enable it, define the following setting in the `configuration.yml` file in the root directory:

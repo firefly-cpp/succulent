@@ -12,6 +12,15 @@ from datetime import datetime
 from werkzeug.utils import secure_filename
 
 
+class UnauthorisedError(ValueError):
+    """The request did not carry the configured password.
+
+    A subclass of :class:`ValueError`, so code that catches ``ValueError``
+    from :meth:`Processing.process` keeps working; the API answers it with
+    ``401 Unauthorized`` instead of ``400 Bad Request``.
+    """
+
+
 class Processing:
     """Class for processing and storing data.
 
@@ -892,7 +901,8 @@ class Processing:
             req (Request): The incoming request object.
 
         Raises:
-            ValueError: Unauthorised access.
+            UnauthorisedError: The password is missing or wrong.
+            ValueError: The submitted data or file is invalid.
 
         Returns:
             datetime: The moment the request was processed. The same value is
@@ -908,7 +918,7 @@ class Processing:
 
         # Password check
         if not self.authorised(req):
-            raise ValueError('Unauthorised access.')
+            raise UnauthorisedError('Unauthorised access.')
 
         if self.format in ['csv', 'json', 'sqlite', 'xml']:
             # Define paths
@@ -993,74 +1003,74 @@ class Processing:
 
         return now
 
+    def empty_table(self):
+        """Create an empty table with the stored columns.
+
+        Returns:
+            pandas.DataFrame: No rows; the configured columns (and
+            ``timestamp`` if enabled).
+        """
+        columns = list(self.columns) + (['timestamp'] if self.timestamp else [])
+        return pd.DataFrame(columns=columns)
+
+    def stored(self, req, enabled, action, verb):
+        """Read the stored data for ``/data`` or ``/export``.
+
+        Args:
+            req (Request): The incoming request object.
+            enabled (bool): Whether the endpoint is enabled in the configuration.
+            action (str): ``'Results'`` or ``'Exporting'``, used in messages.
+            verb (str): ``'are'`` or ``'is'``, to match ``action``.
+
+        Returns:
+            dict: ``{'valid': True, 'data': DataFrame}``, or
+            ``{'valid': False, 'code': ..., 'message': ...}`` with code
+            403 (not enabled or not supported for the format) or 401
+            (missing or wrong password). Without stored data, the table is
+            empty (with the configured columns), not an error.
+        """
+        if not enabled:
+            return {'valid': False, 'code': 403,
+                    'message': f'{action} {verb} not enabled in your current configuration.'}
+
+        if self.format not in ['csv', 'json', 'sqlite', 'xml']:
+            return {'valid': False, 'code': 403,
+                    'message': f'{action} {verb} not supported for the chosen file type ({self.format}).'}
+
+        # Password check
+        if not self.authorised(req):
+            return {'valid': False, 'code': 401, 'message': 'Unauthorised access.'}
+
+        path = os.path.join(self.directory, f'data.{self.format}')
+
+        # Load existing data (empty if the file was removed: do not
+        # reuse stale data), locked so a row being written is not read
+        with self.storage_lock():
+            self.df = self.load(path)
+
+        if self.df.empty and not len(self.df.columns):
+            self.df = self.empty_table()
+
+        return {'valid': True, 'data': self.df}
+
     def data(self, req):
         """Generate results based on the stored data.
 
+        Args:
+            req (Request): The incoming request object.
+
         Returns:
-            dict: The results as a dictionary.
+            dict: The results as a dictionary (see :meth:`stored`).
         """
-        # Configuration check
-        if self.enable_results:
-            # Password check
-            if not self.authorised(req):
-                return {'valid': False, 'code': 401, 'message': 'Unauthorised access.'}
-
-            if self.format in ['csv', 'json', 'sqlite', 'xml']:
-                # Define paths
-                path = os.path.join(
-                    self.directory, f'data.{self.format}'
-                )
-
-                # Load existing data (empty if the file was removed: do not
-                # reuse stale data), locked so a row being written is not read
-                with self.storage_lock():
-                    self.df = self.load(path)
-
-                # Check if data is available
-                if self.df.empty:
-                    return {'valid': False, 'message': 'No data available.'}
-
-                # Send response
-                return {'valid': True, 'data': self.df}
-            else:
-                # Unsupported file type
-                return {'valid': False, 'message': f'Results are not supported for the chosen file type ({self.format}).'}
-        else:
-            # Results are not enabled in configuration
-            return {'valid': False, 'message': 'Results are not enabled in your current configuration.'}
+        return self.stored(req, self.enable_results, 'Results', 'are')
 
     def export(self, req):
         """Export the stored data.
 
+        Args:
+            req (Request): The incoming request object.
+
         Returns:
-            dict: The exported data as a dictionary.
+            dict: The exported data as a dictionary (see :meth:`stored`).
         """
-        # Configuration check
-        if self.enable_export:
-            # Password check
-            if not self.authorised(req):
-                return {'valid': False, 'code': 401, 'message': 'Unauthorised access.'}
-
-            if self.format in ['csv', 'json', 'sqlite', 'xml']:
-                # Define paths
-                path = os.path.join(
-                    self.directory, f'data.{self.format}'
-                )
-
-                # Load existing data (empty if the file was removed: do not
-                # reuse stale data), locked so a row being written is not read
-                with self.storage_lock():
-                    self.df = self.load(path)
-
-                # Check if data is available
-                if self.df.empty:
-                    return {'valid': False, 'message': 'No data available.'}
-
-                # Send response
-                return {'valid': True, 'data': self.df}
-            else:
-                # Unsupported file type
-                return {'valid': False, 'message': f'Exporting is not supported for the chosen file type ({self.format}).'}
-        else:
-            # Results are not enabled in configuration
-            return {'valid': False, 'message': 'Exporting is not enabled in your current configuration.'}
+        return self.stored(req, self.enable_export, 'Exporting', 'is')

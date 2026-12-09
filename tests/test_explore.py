@@ -118,7 +118,7 @@ class TestExplorePage(ExploreTestCase):
         config = dict(TABLE_CONFIG, results=[{'enable': True}])
         api, client = self.make_api(config)
         self.assertNotIn('/explore/export', client.get('/explore').get_data(as_text=True))
-        self.assertEqual(client.get('/explore/export').status_code, 400)
+        self.assertEqual(client.get('/explore/export').status_code, 403)
 
 
 class TestExploreData(ExploreTestCase):

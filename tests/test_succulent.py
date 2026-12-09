@@ -10,7 +10,7 @@ import pytest
 import inspect
 from flask import Flask
 from unittest.mock import MagicMock, Mock
-from succulent.processing import Processing
+from succulent.processing import Processing, UnauthorisedError
 from succulent.api import SucculentAPI
 from succulent.configuration import Configuration
 from datetime import datetime
@@ -397,8 +397,9 @@ class TestPassword(unittest.TestCase):
         for name, kwargs in cases.items():
             with self.subTest(case=name):
                 response = self.client.post('/measure', json={'temperature': 20}, **kwargs)
-                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.json['message'], 'Unauthorised access.')
+                self.assertTrue(response.headers['WWW-Authenticate'].startswith('Bearer'))
 
     def test_foreign_header_does_not_hide_password(self):
         # A proxy/gateway adds its own token header; the client sends the
@@ -422,7 +423,7 @@ class TestPassword(unittest.TestCase):
         response = self.client.post('/measure', json={'temperature': 20},
                                     headers={'Authorization': 'Bearer proxy-token',
                                              'X-API-Key': 'gateway-key'})
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 401)
 
     def test_password_is_not_stored(self):
         self.client.post('/measure', json={'temperature': 20, 'password': 's3cret'})
@@ -434,7 +435,9 @@ class TestPassword(unittest.TestCase):
 
         for endpoint in ['/data', '/export']:
             with self.subTest(endpoint=endpoint):
-                self.assertEqual(self.client.get(endpoint).status_code, 401)
+                response = self.client.get(endpoint)
+                self.assertEqual(response.status_code, 401)
+                self.assertTrue(response.headers['WWW-Authenticate'].startswith('Bearer'))
                 self.assertEqual(self.client.get(
                     endpoint, headers={'Authorization': 'Bearer wrong'}).status_code, 401)
                 self.assertEqual(self.client.get(
@@ -461,12 +464,14 @@ class TestXmlResults(unittest.TestCase):
         self.client = self.api.app.test_client()
         self.headers = {'X-API-Key': 's3cret', 'Content-Type': 'application/xml'}
 
-    def test_no_data_returns_400(self):
-        for endpoint in ['/data', '/export']:
-            with self.subTest(endpoint=endpoint):
-                response = self.client.get(endpoint, headers=self.headers)
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json['message'], 'No data available.')
+    def test_no_data_returns_empty_table(self):
+        response = self.client.get('/data', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {'data': []})
+
+        response = self.client.get('/export', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_data(as_text=True).strip(), 'temperature,humidity')
 
     def test_data_and_export(self):
         for body in ['<data><temperature>21.5</temperature><humidity>40</humidity></data>',
@@ -537,7 +542,7 @@ class TestXmlRequests(unittest.TestCase):
         response = self.client.post(
             '/measure', headers=self.xml,
             data='<data><temperature>22</temperature><password>wrong</password></data>')
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json['message'], 'Unauthorised access.')
 
     def test_json_body_with_xml_format(self):
@@ -747,11 +752,62 @@ class TestStaleData(unittest.TestCase):
         # Remove the stored data while the server keeps running
         os.remove(os.path.join(self.api.processing.directory, 'data.csv'))
 
+        response = self.client.get('/data', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {'data': []})
+
+        response = self.client.get('/export', headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('20', response.get_data(as_text=True))
+
+
+class TestStatusCodes(unittest.TestCase):
+    """
+    Test the HTTP status codes of /data and /export, and of a rejected password.
+    """
+
+    def config_path(self, name):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+    def test_disabled_results_and_export_return_403(self):
+        # configuration.yml does not enable results or export
+        api = SucculentAPI(config=self.config_path('configuration.yml'), format='csv')
+        client = api.app.test_client()
+        for endpoint, message in [
+                ('/data', 'Results are not enabled in your current configuration.'),
+                ('/export', 'Exporting is not enabled in your current configuration.')]:
+            with self.subTest(endpoint=endpoint):
+                response = client.get(endpoint)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json['message'], message)
+
+    def test_image_format_has_no_table(self):
+        api = SucculentAPI(config=self.config_path('image.yml'), format='image')
+        api.processing.enable_results = True
+        api.processing.enable_export = True
+        client = api.app.test_client()
         for endpoint in ['/data', '/export']:
             with self.subTest(endpoint=endpoint):
-                response = self.client.get(endpoint, headers=self.headers)
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json['message'], 'No data available.')
+                response = client.get(endpoint)
+                self.assertEqual(response.status_code, 403)
+                self.assertIn('not supported', response.json['message'])
+
+    def test_empty_export_has_timestamp_column(self):
+        api = SucculentAPI(config=self.config_path('password.yml'), format='csv')
+        api.processing.timestamp = True
+        response = api.app.test_client().get('/export', headers={'X-API-Key': 's3cret'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_data(as_text=True).strip(),
+                         'temperature,humidity,timestamp')
+
+    def test_unauthorised_error_is_a_value_error(self):
+        # Code that catches ValueError from process() keeps working
+        self.assertTrue(issubclass(UnauthorisedError, ValueError))
+        api = SucculentAPI(config=self.config_path('password.yml'), format='csv')
+        with api.app.test_request_context('/measure?temperature=20', method='POST'):
+            from flask import request
+            with self.assertRaises(UnauthorisedError):
+                api.processing.process(request)
 
 
 class TestDataJson(unittest.TestCase):
