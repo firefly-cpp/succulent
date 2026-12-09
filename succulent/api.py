@@ -4,7 +4,7 @@ import pandas as pd
 from flask import Flask, Request, jsonify, request, url_for, make_response
 from werkzeug.exceptions import BadRequest, HTTPException
 from succulent.configuration import Configuration
-from succulent.processing import Processing
+from succulent.processing import Processing, UnauthorisedError
 from succulent.explore import Explorer
 
 
@@ -139,17 +139,51 @@ class SucculentAPI:
         # Send response
         return jsonify({'url': url}), 200
 
+    @staticmethod
+    def unauthorised(message='Unauthorised access.'):
+        """Build a 401 response that names the expected authentication scheme.
+
+        Args:
+            message (str): The error message.
+
+        Returns:
+            Response: JSON response with status 401 and a
+            ``WWW-Authenticate: Bearer`` header.
+        """
+        response = jsonify({'message': message})
+        response.status_code = 401
+        response.headers['WWW-Authenticate'] = 'Bearer realm="succulent"'
+        return response
+
+    def failed(self, result):
+        """Turn a failed result of :meth:`Processing.data` or ``export`` into a response.
+
+        Args:
+            result (dict): The result, with ``message`` and ``code``.
+
+        Returns:
+            Response: JSON response with the error message.
+        """
+        code = result.get('code', 400)
+        if code == 401:
+            return self.unauthorised(result['message'])
+        return jsonify({'message': result['message']}), code
+
     def measure(self):
         """Process the incoming request and store the timestamp.
 
         Returns:
-            Response: JSON response with a success message and timestamp.
+            Response: JSON response with a success message and timestamp;
+            401 if the password is missing or wrong, 400 if the data is
+            invalid.
         """
         try:
             # Process request; returns the timestamp used for storage
             processed_at = self.processing.process(request)
+        except UnauthorisedError as err:
+            return self.unauthorised(str(err))
         except ValueError as err:
-            # Invalid file type
+            # Invalid data or file
             return jsonify({'message': str(err)}), 400
 
         # Send response
@@ -160,11 +194,12 @@ class SucculentAPI:
         """Display the stored data.
 
         Returns:
-            Response: JSON response with the stored data.
+            Response: JSON response with the stored data (an empty list if
+            nothing is stored yet).
         """
         data = self.processing.data(request)
         if not data['valid']:
-            return jsonify({'message': data['message']}), data.get('code', 400)
+            return self.failed(data)
 
         # Missing values (NaN) and infinities are not valid JSON, so send them
         # as null, which every JSON client (e.g. JavaScript) can read
@@ -175,10 +210,14 @@ class SucculentAPI:
 
     def export(self):
         """Export the stored data to a CSV file.
+
+        Returns:
+            Response: The CSV file (only the header row if nothing is
+            stored yet).
         """
         data = self.processing.export(request)
         if not data['valid']:
-            return jsonify({'message': data['message']}), data.get('code', 400)
+            return self.failed(data)
 
         # Convert DataFrame to CSV
         csv_data = data['data'].to_csv(index=False)
