@@ -1,16 +1,18 @@
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 
 import pandas as pd
 import yaml
 
 from succulent.api import SucculentAPI
-from succulent.explore import Explorer
+from succulent.explore import Explorer, LoginThrottle
 
 
 PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
@@ -21,6 +23,18 @@ def strict_json(response):
     def reject(constant):
         raise ValueError(f'Invalid JSON constant: {constant}')
     return json.loads(response.get_data(as_text=True), parse_constant=reject)
+
+
+def csrf_token(client, path='/explore/login'):
+    """Read the form token from a page, as a browser would submit it."""
+    html = client.get(path).get_data(as_text=True)
+    return re.search(r'name="csrf_token" value="([^"]+)"', html).group(1)
+
+
+def login(client, password, **kwargs):
+    """Submit the password prompt like a browser (with its form token)."""
+    return client.post('/explore/login',
+                       data={'password': password, 'csrf_token': csrf_token(client)}, **kwargs)
 
 
 class ExploreTestCase(unittest.TestCase):
@@ -312,19 +326,19 @@ class TestExplorePassword(ExploreTestCase):
         self.assertEqual(self.client.get('/explore/api/data?password=s3cret').status_code, 401)
 
     def test_wrong_password(self):
-        response = self.client.post('/explore/login', data={'password': 'wrong'})
+        response = login(self.client, 'wrong')
         self.assertEqual(response.status_code, 401)
         self.assertIn('Wrong password', response.get_data(as_text=True))
         self.assertEqual(self.client.get('/explore/api/data').status_code, 401)
 
     def test_login_and_logout(self):
         self.assertEqual(self.client.get('/explore/login').status_code, 200)
-        response = self.client.post('/explore/login', data={'password': 's3cret'})
+        response = login(self.client, 's3cret')
         self.assertEqual(response.status_code, 302)
         self.assertEqual(self.client.get('/explore').status_code, 200)
         self.assertEqual(self.client.get('/explore/api/data').status_code, 200)
 
-        self.client.post('/explore/logout')
+        self.client.post('/explore/logout', data={'csrf_token': csrf_token(self.client, '/explore')})
         self.assertEqual(self.client.get('/explore/api/data').status_code, 401)
 
     def test_header_for_scripts(self):
@@ -335,10 +349,10 @@ class TestExplorePassword(ExploreTestCase):
 
     def test_numeric_password(self):
         api, client = self.make_api(dict(TABLE_CONFIG, password=1234))
-        self.assertEqual(client.post('/explore/login', data={'password': '1234'}).status_code, 302)
+        self.assertEqual(login(client, '1234').status_code, 302)
 
     def test_session_cookie_flags(self):
-        response = self.client.post('/explore/login', data={'password': 's3cret'})
+        response = login(self.client, 's3cret')
         cookie = response.headers['Set-Cookie']
         self.assertIn('HttpOnly', cookie)
         self.assertIn('SameSite=Lax', cookie)
@@ -348,7 +362,7 @@ class TestExplorePassword(ExploreTestCase):
         api, client = self.make_api(dict(TABLE_CONFIG, password='s3cret', explore=[{'enable': False}]))
         api.app.config['SESSION_COOKIE_SAMESITE'] = 'Strict'
         Explorer(api.processing, [{'enable': True}]).register(api.app)
-        cookie = client.post('/explore/login', data={'password': 's3cret'}).headers['Set-Cookie']
+        cookie = login(client, 's3cret').headers['Set-Cookie']
         self.assertIn('SameSite=Strict', cookie)
 
     def test_secret_key_from_config(self):
@@ -361,7 +375,7 @@ class TestExplorePassword(ExploreTestCase):
         other, other_client = self.make_api(dict(TABLE_CONFIG, password='s3cret'))
         self.assertEqual(self.api.app.secret_key, other.app.secret_key)
 
-        self.client.post('/explore/login', data={'password': 's3cret'})
+        login(self.client, 's3cret')
         cookie = self.client.get_cookie('session')
         other_client.set_cookie('session', cookie.value)
         self.assertEqual(other_client.get('/explore/api/data').status_code, 200)
@@ -370,13 +384,86 @@ class TestExplorePassword(ExploreTestCase):
         changed, changed_client = self.make_api(dict(TABLE_CONFIG, password='new'))
         self.assertNotEqual(self.api.app.secret_key, changed.app.secret_key)
 
-        self.client.post('/explore/login', data={'password': 's3cret'})
+        login(self.client, 's3cret')
         changed_client.set_cookie('session', self.client.get_cookie('session').value)
         self.assertEqual(changed_client.get('/explore/api/data').status_code, 401)
 
     def test_key_is_not_the_password(self):
         self.assertNotIn('s3cret', self.api.app.secret_key)
         self.assertEqual(len(self.api.app.secret_key), 64)
+
+
+class TestExploreLoginProtection(ExploreTestCase):
+    """CSRF tokens on the login/logout forms and limits on wrong passwords."""
+
+    def setUp(self):
+        self.api, self.client = self.make_api(dict(TABLE_CONFIG, password='s3cret'))
+        self.throttle = self.api.explorer.throttle
+
+    def test_login_without_token_is_rejected(self):
+        response = self.client.post('/explore/login', data={'password': 's3cret'})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('expired', response.get_data(as_text=True))
+        self.assertEqual(self.client.get('/explore/api/data').status_code, 401)
+
+    def test_token_of_another_session_is_rejected(self):
+        other = self.api.app.test_client()
+        response = self.client.post('/explore/login',
+                                    data={'password': 's3cret', 'csrf_token': csrf_token(other)})
+        self.assertEqual(response.status_code, 400)
+
+    def test_logout_requires_token(self):
+        login(self.client, 's3cret')
+        self.assertEqual(self.client.post('/explore/logout').status_code, 400)
+        self.assertEqual(self.client.get('/explore/api/data').status_code, 200)
+
+        token = csrf_token(self.client, '/explore')
+        self.assertEqual(self.client.post('/explore/logout', data={'csrf_token': token}).status_code, 302)
+        self.assertEqual(self.client.get('/explore/api/data').status_code, 401)
+
+    def test_wrong_password_page_can_be_resubmitted(self):
+        html = login(self.client, 'wrong').get_data(as_text=True)
+        self.assertIn('name="csrf_token"', html)
+        self.assertEqual(login(self.client, 's3cret').status_code, 302)
+
+    def test_too_many_wrong_passwords(self):
+        for _ in range(self.throttle.max_failures):
+            self.assertEqual(login(self.client, 'wrong').status_code, 401)
+
+        # Locked: even the correct password is not checked
+        response = login(self.client, 's3cret')
+        self.assertEqual(response.status_code, 429)
+        self.assertGreater(int(response.headers['Retry-After']), 0)
+        self.assertIn('Too many wrong passwords', response.get_data(as_text=True))
+        self.assertEqual(self.client.get('/explore/api/data').status_code, 401)
+
+        # Another address is not affected
+        other = self.api.app.test_client()
+        response = login(other, 's3cret', environ_base={'REMOTE_ADDR': '10.0.0.2'})
+        self.assertEqual(response.status_code, 302)
+
+    def test_lock_ends_after_window(self):
+        clock = [1000.0]
+        with unittest.mock.patch('succulent.explore.time.monotonic', lambda: clock[0]):
+            for _ in range(self.throttle.max_failures):
+                login(self.client, 'wrong')
+            self.assertEqual(login(self.client, 's3cret').status_code, 429)
+            clock[0] += self.throttle.window
+            self.assertEqual(login(self.client, 's3cret').status_code, 302)
+
+    def test_success_clears_failures(self):
+        for _ in range(self.throttle.max_failures - 1):
+            login(self.client, 'wrong')
+        self.assertEqual(login(self.client, 's3cret').status_code, 302)
+        self.assertEqual(self.throttle.failures, {})
+
+    def test_remembered_clients_are_bounded(self):
+        throttle = LoginThrottle(max_failures=1, max_clients=2)
+        for client in ['a', 'b', 'c']:
+            throttle.failed(client)
+        self.assertEqual(list(throttle.failures), ['b', 'c'])
+        self.assertEqual(throttle.retry_after('a'), 0)
+        self.assertGreater(throttle.retry_after('c'), 0)
 
 
 class TestExploreImages(ExploreTestCase):

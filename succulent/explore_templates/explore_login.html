@@ -16,6 +16,7 @@
     <h1>This data is password protected</h1>
     <p class="muted">Enter the password from configuration.yml. It is kept in a session cookie, not in the URL.</p>
   </div>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <div class="field">
     <label for="password">Password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
@@ -23,7 +24,7 @@
   {% if error %}
   <p class="alert" role="alert">
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v5"></path><path d="M12 16h.01"></path></svg>
-    Wrong password. Try again.
+    {{ error }}
   </p>
   {% endif %}
   <button type="submit" class="btn dark wide">Open dashboard</button>
