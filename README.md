@@ -289,6 +289,8 @@ With `timestamp: true`, you can choose the time range (1 h, 24 h, 7 d, 30 d or a
 
 If a password is set, the dashboard asks for it once and keeps the session in a cookie, so the password never appears in the URL. Sessions stay valid across restarts and in every server process (e.g. several gunicorn workers); changing the password ends them. To choose the key for the session cookie yourself, set a `secret_key` in the configuration. Scripts can read `/explore/api/data` with the `Authorization: Bearer password` or `X-API-Key: password` header instead.
 
+The password prompt and the sign-out button are protected against cross-site request forgery (a hidden form token), so another website cannot submit them. After 5 wrong passwords from one address within 15 minutes, the prompt refuses further attempts from that address with a `429` response until 15 minutes after the first of those attempts. The count is kept in memory for each server process. Behind a reverse proxy, use Flask's [`ProxyFix`](https://flask.palletsprojects.com/en/stable/deploying/proxy_fix/) so that the client's address is counted, not the proxy's.
+
 The dashboard only reads the stored data; data collection works exactly as without it. It needs no internet access (no external scripts or fonts), so it also works on a local network, and values sent by devices are always shown as text.
 
 ## 📄 Cite us

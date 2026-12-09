@@ -15,6 +15,9 @@ import hmac
 import math
 import os
 import secrets
+import threading
+import time
+from collections import deque
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -23,6 +26,92 @@ from flask import (Blueprint, abort, jsonify, make_response, redirect,
                    render_template, request, send_from_directory, session,
                    url_for)
 from werkzeug.utils import secure_filename
+
+
+class LoginThrottle:
+    """Limit failed password attempts on the dashboard prompt per client.
+
+    After ``max_failures`` wrong passwords from one address within
+    ``window`` seconds, further attempts from that address are refused
+    (without checking the password) until the oldest failure is older than
+    ``window``. A successful login clears the address.
+
+    The counts are kept in memory, per server process: with several
+    gunicorn workers, each worker counts on its own. Behind a reverse proxy,
+    configure Flask's ``ProxyFix`` so that ``request.remote_addr`` is the
+    client and not the proxy.
+
+    Args:
+        max_failures (int): Wrong passwords allowed per address and window.
+        window (float): Length of the window in seconds.
+        max_clients (int): Most addresses remembered; the oldest are
+            forgotten first, so memory use stays bounded.
+    """
+
+    def __init__(self, max_failures=5, window=15 * 60, max_clients=10000):
+        self.max_failures = max_failures
+        self.window = window
+        self.max_clients = max_clients
+        self.failures = {}
+        self.lock = threading.Lock()
+
+    def recent(self, client, now):
+        """Return the client's failures within the window (dropping older ones)."""
+        attempts = self.failures.get(client)
+        if attempts is None:
+            return None
+        while attempts and attempts[0] <= now - self.window:
+            attempts.popleft()
+        if not attempts:
+            del self.failures[client]
+            return None
+        return attempts
+
+    def retry_after(self, client):
+        """Seconds until the client may try again (0 if it may now).
+
+        Args:
+            client (str): The client's address.
+
+        Returns:
+            int: Seconds to wait.
+        """
+        with self.lock:
+            now = time.monotonic()
+            attempts = self.recent(client, now)
+            if attempts is None or len(attempts) < self.max_failures:
+                return 0
+            return max(1, math.ceil(attempts[0] + self.window - now))
+
+    def failed(self, client):
+        """Record a wrong password from the client.
+
+        Args:
+            client (str): The client's address.
+
+        Returns:
+            None
+        """
+        with self.lock:
+            now = time.monotonic()
+            attempts = self.recent(client, now)
+            if attempts is None:
+                while len(self.failures) >= self.max_clients:
+                    del self.failures[next(iter(self.failures))]
+                attempts = self.failures[client] = deque()
+            attempts.append(now)
+
+    def succeeded(self, client):
+        """Forget the client's failures after a successful login.
+
+        Args:
+            client (str): The client's address.
+
+        Returns:
+            None
+        """
+        with self.lock:
+            self.failures.pop(client, None)
 
 
 class Explorer:
@@ -59,12 +148,17 @@ class Explorer:
     # Session key set after a successful password prompt
     SESSION_KEY = 'succulent_explore'
 
+    # Session key of the token that the login and logout forms must send
+    # back, so another site cannot submit them (CSRF)
+    CSRF_KEY = 'succulent_explore_csrf'
+
     # Data formats that store measurements in a table
     TABLE_FORMATS = ['csv', 'json', 'sqlite', 'xml']
 
     def __init__(self, processing, config=None):
         self.processing = processing
         self.refresh = 10
+        self.throttle = LoginThrottle()
 
         settings = self.settings(config)
         if 'refresh' in settings:
@@ -193,8 +287,52 @@ class Explorer:
         return bool(request.headers.get('Authorization') or request.headers.get('X-API-Key')) \
             and self.processing.authorised(request)
 
+    def csrf_token(self):
+        """Return the session's form token, creating it if needed.
+
+        Returns:
+            str: The token to put in the login and logout forms.
+        """
+        token = session.get(self.CSRF_KEY)
+        if not isinstance(token, str) or not token:
+            token = secrets.token_urlsafe(32)
+            session[self.CSRF_KEY] = token
+        return token
+
+    def csrf_valid(self):
+        """Check the form token sent with the current POST request.
+
+        Returns:
+            bool: True if it matches the token in the session.
+        """
+        expected = session.get(self.CSRF_KEY)
+        supplied = request.form.get('csrf_token', '')
+        if not isinstance(expected, str) or not expected or not supplied:
+            return False
+        return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
+
+    def login_page(self, error=None, status=200, headers=None):
+        """Render the password prompt.
+
+        Args:
+            error (str or None): Message shown above the button.
+            status (int): HTTP status code.
+            headers (dict or None): Extra response headers.
+
+        Returns:
+            Response: The prompt.
+        """
+        response = make_response(render_template(
+            'explore_login.html', error=error, csrf_token=self.csrf_token()), status)
+        response.headers.update(headers or {})
+        return response
+
     def login(self):
         """Show the password prompt (GET) or check the password (POST).
+
+        A POST must carry the form token from the prompt (CSRF protection).
+        After too many wrong passwords from one address, attempts are
+        refused with 429 for a while (see :class:`LoginThrottle`).
 
         Returns:
             Response: The prompt, or a redirect to the dashboard.
@@ -202,24 +340,43 @@ class Explorer:
         if not self.processing.password:
             return redirect(url_for('explore.page'))
 
-        error = False
-        if request.method == 'POST':
-            supplied = request.form.get('password', '')
-            expected = str(self.processing.password).encode('utf-8')
-            if hmac.compare_digest(supplied.encode('utf-8'), expected):
-                session.clear()
-                session[self.SESSION_KEY] = True
-                return redirect(url_for('explore.page'))
-            error = True
+        if request.method != 'POST':
+            return self.login_page()
 
-        return render_template('explore_login.html', error=error), 401 if error else 200
+        if not self.csrf_valid():
+            return self.login_page('The form has expired. Please try again.', 400)
+
+        client = request.remote_addr or 'unknown'
+        wait = self.throttle.retry_after(client)
+        if wait:
+            minutes = math.ceil(wait / 60)
+            return self.login_page(
+                f'Too many wrong passwords. Try again in {minutes} '
+                f'minute{"s" if minutes != 1 else ""}.',
+                429, {'Retry-After': str(wait)})
+
+        supplied = request.form.get('password', '')
+        expected = str(self.processing.password).encode('utf-8')
+        if hmac.compare_digest(supplied.encode('utf-8'), expected):
+            self.throttle.succeeded(client)
+            session.clear()
+            session[self.SESSION_KEY] = True
+            return redirect(url_for('explore.page'))
+
+        self.throttle.failed(client)
+        return self.login_page('Wrong password. Try again.', 401)
 
     def logout(self):
         """End the dashboard session.
 
+        The form token from the dashboard must be sent (CSRF protection), so
+        another site cannot sign the user out.
+
         Returns:
             Response: A redirect to the password prompt.
         """
+        if not self.csrf_valid():
+            return jsonify({'message': 'The form has expired. Please reload the page.'}), 400
         session.pop(self.SESSION_KEY, None)
         return redirect(url_for('explore.login'))
 
@@ -255,6 +412,7 @@ class Explorer:
             format=self.processing.format,
             refresh=self.refresh,
             protected=bool(self.processing.password),
+            csrf_token=self.csrf_token() if self.processing.password else None,
             gallery=self.processing.format == 'image',
             export_url=url_for('explore.export') if can_export else None)
 

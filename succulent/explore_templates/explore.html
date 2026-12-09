@@ -38,6 +38,7 @@
       {% endif %}
       {% if protected %}
       <form method="post" action="{{ url_for('explore.logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="btn">Sign out</button>
       </form>
       {% endif %}
